@@ -55,6 +55,7 @@ class TitleInfoRepository(
     private val backgroundPermits = Semaphore(2)
     private val played = MutableStateFlow<Map<TitleRef, String>>(emptyMap())
     private val _invalidations = MutableStateFlow(0)
+    private val _watchlistToggles = MutableStateFlow<Map<Long, Boolean?>>(emptyMap())
     private val _watchlistChanges = MutableStateFlow<List<WatchlistChange>>(emptyList())
 
     /** Stream-page backdrop paths recorded after playback. */
@@ -62,6 +63,9 @@ class TitleInfoRepository(
 
     /** Counts [invalidate] calls (plays): home revalidates «ادامه تماشا» when it changed. */
     val invalidations: StateFlow<Int> = _invalidations
+
+    /** «لیست من» toggles the site hasn't answered yet: postId → the state each will give (null: unknown). */
+    val watchlistToggles: StateFlow<Map<Long, Boolean?>> = _watchlistToggles
 
     /** Every «لیست من» toggle the site accepted, oldest first: a showing watchlist grid follows them. */
     val watchlistChanges: StateFlow<List<WatchlistChange>> = _watchlistChanges
@@ -93,9 +97,7 @@ class TitleInfoRepository(
                         // Overtaken while queued: the newer fetch may be done already, or still under way.
                         fresh(ref, maxAgeMs)?.let { return@async it }
                         inFlight[ref]?.takeIf { it !== fetch }.also { fetch.started = it == null }
-                    } ?: return@async api.title(ref).also { d ->
-                        synchronized(lock) { if (stamp == epoch to (versions[ref] ?: 0)) cache[ref] = Entry(d, now()) }
-                    }
+                    } ?: return@async fetch(ref, stamp)
                 }
                 newer.job.await()
             } finally {
@@ -103,6 +105,18 @@ class TitleInfoRepository(
             }
         }
         return fetch
+    }
+
+    /** The site's page; a watchlist toggle that landed meanwhile wins over the state the page was rendered with. */
+    private suspend fun fetch(ref: TitleRef, stamp: Pair<Int, Int>): TitleDetail {
+        val changesBefore = _watchlistChanges.value.size
+        val page = api.title(ref)
+        return synchronized(lock) {
+            val change = _watchlistChanges.value.drop(changesBefore).lastOrNull { it.ref.postId == ref.postId }
+            val d = if (change != null) page.copy(inWatchlist = change.inList) else page
+            if (stamp == epoch to (versions[ref] ?: 0)) cache[ref] = Entry(d, now())
+            d
+        }
     }
 
     private suspend inline fun <T> withPermit(priority: Boolean, block: () -> T): T =
@@ -133,17 +147,31 @@ class TitleInfoRepository(
     /**
      * Toggles [ref] on the site's «لیست من» and records it; [inList] is the state that gives (null: unknown).
      * Runs in this repository's scope: leaving the page must neither cut off a request the site may already
-     * have acted on nor leave the change unrecorded.
+     * have acted on nor leave the change unrecorded. The site flips on every request, so a title whose toggle
+     * is still under way ([watchlistToggles]) is not toggled again, whichever page asks.
      */
-    suspend fun toggleWatchlist(ref: TitleRef, inList: Boolean?): Unit = scope.async {
-        api.setWatchlist(ref.postId, "watch")
-        watchlistChanged(ref, inList)
-    }.await()
+    suspend fun toggleWatchlist(ref: TitleRef, inList: Boolean?) {
+        synchronized(lock) {
+            if (ref.postId in _watchlistToggles.value) return
+            _watchlistToggles.update { it + (ref.postId to inList) }
+        }
+        scope.async {
+            try {
+                api.setWatchlist(ref.postId, "watch")
+                watchlistChanged(ref, inList)
+            } finally {
+                _watchlistToggles.update { it - ref.postId }
+            }
+        }.await()
+    }
 
     /** The app toggled [ref] on the site's «لیست من»; [inList] is its state now (null: unknown). */
     fun watchlistChanged(ref: TitleRef, inList: Boolean?) {
-        patch(ref) { it.copy(inWatchlist = inList) }
-        _watchlistChanges.update { it + WatchlistChange(ref, inList) }
+        // Together, so a page fetch finishing now either is patched or sees the change.
+        synchronized(lock) {
+            patch(ref) { it.copy(inWatchlist = inList) }
+            _watchlistChanges.update { it + WatchlistChange(ref, inList) }
+        }
     }
 
     /** Session change: forget every title, fetch under way and played backdrop. */

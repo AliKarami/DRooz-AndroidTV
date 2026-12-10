@@ -14,6 +14,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
+/** A title put on or taken off «لیست من» by this app; [inList] is null when the page didn't say what it was before. */
+data class WatchlistChange(val ref: TitleRef, val inList: Boolean?)
+
 /**
  * Title details cache: TTL, in-flight dedupe, at most 2 concurrent background fetches and 3 in all
  * ([get]'s priority callers take any free permit); failures are not cached.
@@ -52,7 +55,7 @@ class TitleInfoRepository(
     private val backgroundPermits = Semaphore(2)
     private val played = MutableStateFlow<Map<TitleRef, String>>(emptyMap())
     private val _invalidations = MutableStateFlow(0)
-    private val _watchlistChanges = MutableStateFlow(0)
+    private val _watchlistChanges = MutableStateFlow<List<WatchlistChange>>(emptyList())
 
     /** Stream-page backdrop paths recorded after playback. */
     val playedBackdrops: StateFlow<Map<TitleRef, String>> = played
@@ -60,8 +63,8 @@ class TitleInfoRepository(
     /** Counts [invalidate] calls (plays): home revalidates «ادامه تماشا» when it changed. */
     val invalidations: StateFlow<Int> = _invalidations
 
-    /** Counts «لیست من» toggles ([watchlistChanged]): a showing watchlist grid reloads when it changed. */
-    val watchlistChanges: StateFlow<Int> = _watchlistChanges
+    /** Every «لیست من» toggle the site accepted, oldest first: a showing watchlist grid follows them. */
+    val watchlistChanges: StateFlow<List<WatchlistChange>> = _watchlistChanges
 
     /**
      * [maxAgeMs]: a cached detail older than this is refetched (a page the user opens must show new
@@ -127,8 +130,21 @@ class TitleInfoRepository(
         cache.computeIfPresent(ref) { _, e -> Entry(f(e.detail), e.at, e.stale) }
     }
 
-    /** The app toggled a title's «لیست من» state on the site. */
-    fun watchlistChanged() = _watchlistChanges.update { it + 1 }
+    /**
+     * Toggles [ref] on the site's «لیست من» and records it; [inList] is the state that gives (null: unknown).
+     * Runs in this repository's scope: leaving the page must neither cut off a request the site may already
+     * have acted on nor leave the change unrecorded.
+     */
+    suspend fun toggleWatchlist(ref: TitleRef, inList: Boolean?): Unit = scope.async {
+        api.setWatchlist(ref.postId, "watch")
+        watchlistChanged(ref, inList)
+    }.await()
+
+    /** The app toggled [ref] on the site's «لیست من»; [inList] is its state now (null: unknown). */
+    fun watchlistChanged(ref: TitleRef, inList: Boolean?) {
+        patch(ref) { it.copy(inWatchlist = inList) }
+        _watchlistChanges.update { it + WatchlistChange(ref, inList) }
+    }
 
     /** Session change: forget every title, fetch under way and played backdrop. */
     fun clear() {

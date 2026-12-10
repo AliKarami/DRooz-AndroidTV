@@ -3,6 +3,8 @@ package com.alikarami.drooz.ui.title
 import com.alikarami.drooz.data.SiteApi
 import com.alikarami.drooz.player.PlayerArgs
 import com.alikarami.drooz.data.TitleInfoRepository
+import com.alikarami.drooz.data.WatchlistChange
+import androidx.lifecycle.ViewModelStore
 import com.alikarami.drooz.data.TitlePrefs
 import com.alikarami.drooz.data.WatchEntry
 import com.alikarami.drooz.data.WatchStore
@@ -319,10 +321,22 @@ class TitleViewModelTest {
     @Test fun watchlistToggleIsAnnounced() = runTest(dispatcher) {
         val (v, api, repo) = loadWithRepo(series(0).copy(inWatchlist = false))
         v.toggleWatchlist(); advanceUntilIdle()
-        assertEquals(1, repo.watchlistChanges.value)
+        assertEquals(listOf(WatchlistChange(api.d.card.ref, true)), repo.watchlistChanges.value)
         api.failWatchlist = true
         v.toggleWatchlist(); advanceUntilIdle()
-        assertEquals(1, repo.watchlistChanges.value)
+        assertEquals(listOf(WatchlistChange(api.d.card.ref, true)), repo.watchlistChanges.value)
+    }
+
+    // #12: Back before the site has answered must not lose the toggle, or «لیست من» keeps showing the title.
+    @Test fun watchlistToggleSurvivesLeavingThePage() = runTest(dispatcher) {
+        val (v, api, repo) = loadWithRepo(series(0).copy(inWatchlist = true))
+        api.gate = CompletableDeferred()
+        v.toggleWatchlist(); runCurrent()
+        ViewModelStore().apply { put("title", v) }.clear(); runCurrent()
+        api.gate!!.complete(Unit); advanceUntilIdle()
+        assertEquals(listOf(7L to "watch"), api.watchlist)
+        assertEquals(listOf(WatchlistChange(api.d.card.ref, false)), repo.watchlistChanges.value)
+        assertEquals(false, repo.peek(api.d.card.ref)?.inWatchlist)
     }
 
     @Test fun watchlistFailureReverts() = runTest(dispatcher) {

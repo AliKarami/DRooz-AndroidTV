@@ -169,11 +169,8 @@ class TitleViewModel(
             watchlistInFlight = false
             inWatchlist = previous; error = it.message ?: "error"; publish()
         }) {
-            api.setWatchlist(ref.postId, "watch")
+            titleInfo.toggleWatchlist(ref, previous?.not())
             watchlistInFlight = false
-            val now = inWatchlist
-            titleInfo.patch(ref) { it.copy(inWatchlist = now) }
-            titleInfo.watchlistChanged()
         }
     }
 

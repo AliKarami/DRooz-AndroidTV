@@ -28,8 +28,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.alikarami.drooz.AppGraph
@@ -68,7 +69,8 @@ private const val HeroFraction = 0.35f
 fun ListScreen(vm: ListViewModel, onOpen: (TitleRef) -> Unit, emptyText: String? = null) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     // Back from a title page that changed «لیست من»: the grid reloads in place.
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.onResume() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(vm, lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { vm.whileShowing() } }
     BoxWithConstraints(Modifier.fillMaxSize().background(DroozColors.Background)) {
         val gridTop = maxHeight * HeroFraction
         val cellWidth = gridCellWidth(maxWidth)

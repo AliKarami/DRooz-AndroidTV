@@ -233,10 +233,10 @@ class TitleInfoRepositoryTest {
     }
 
     // The title page toggled «لیست من»: a showing watchlist grid learns it must reload.
-    @Test fun watchlistChangesAreCounted() = runTest {
+    @Test fun watchlistChangesAreRecorded() = runTest {
         val repo = TitleInfoRepository(FakeApi { detail(it) }, { 0 }, 1000, backgroundScope)
-        assertEquals(0, repo.watchlistChanges.value)
-        repo.watchlistChanged()
-        assertEquals(1, repo.watchlistChanges.value)
+        assertEquals(emptyList<WatchlistChange>(), repo.watchlistChanges.value)
+        repo.watchlistChanged(ref(1), false)
+        assertEquals(listOf(WatchlistChange(ref(1), false)), repo.watchlistChanges.value)
     }
 }

@@ -23,9 +23,11 @@ import com.alikarami.drooz.ui.common.safeLaunch
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 data class EpisodeUi(val episode: Episode, val label: String, val minutes: Int?, val watched: Boolean, val progress: Float?)
 
@@ -62,7 +64,10 @@ class TitleViewModel(
     private var inWatchlist: Boolean? = null
     private var error: String? = null
     private var serverBusy = false
+    /** A toggle of this title (from this page or another) awaits the site's answer. */
     private var watchlistInFlight = false
+    /** How many of the repository's watchlist changes this page has taken in. */
+    private var seenWatchlist = titleInfo.watchlistChanges.value.size
     private var dubRestored = false
     /** This title's local watch entries by streamId. */
     private var local: Map<String, WatchEntry> = emptyMap()
@@ -78,7 +83,10 @@ class TitleViewModel(
     /** One-shot: open the player. Collect only while the page is resumed. */
     val playEvents: Flow<PlayEvent> = _play.receiveAsFlow()
 
-    init { load() }
+    init {
+        followWatchlist()
+        load()
+    }
 
     /**
      * Shows the cached page at once (even one a play has invalidated: no skeleton), then the current one:
@@ -119,7 +127,8 @@ class TitleViewModel(
         if (dub && d.catalog.dub.isEmpty()) dub = false
         // A refresh never moves the page under the user: the season showing (and its focused tile) stays.
         if (detail != null && seasonOverride == null) seasonOverride = _state.value.selectedSeason
-        if (!watchlistInFlight) inWatchlist = d.inWatchlist
+        val toggles = titleInfo.watchlistToggles.value
+        inWatchlist = if (ref.postId in toggles) toggles[ref.postId] else d.inWatchlist
         detail = d
         publish()
     }
@@ -156,24 +165,44 @@ class TitleViewModel(
     /**
      * The site's toggle flips the state server-side. A known state flips (and the cached page with it);
      * an unknown one (page didn't say) stays unknown: the control never claims a state it can't know.
+     * [followWatchlist] shows the outcome.
      */
     fun toggleWatchlist() {
         // Overlapping requests could invert the real state.
         if (watchlistInFlight) return
-        watchlistInFlight = true
-        val previous = inWatchlist
-        inWatchlist = previous?.not()
         error = null
         publish()
-        viewModelScope.safeLaunch(onError = {
-            watchlistInFlight = false
-            inWatchlist = previous; error = it.message ?: "error"; publish()
-        }) {
-            api.setWatchlist(ref.postId, "watch")
-            watchlistInFlight = false
-            val now = inWatchlist
-            titleInfo.patch(ref) { it.copy(inWatchlist = now) }
-            titleInfo.watchlistChanged()
+        viewModelScope.safeLaunch(onError = { error = it.message ?: "error"; publish() }) {
+            titleInfo.toggleWatchlist(ref, inWatchlist?.not())
+        }
+    }
+
+    /**
+     * Keeps the heart on the repository's state, whichever page of this title made the toggle (it outlives its
+     * page, and one title can be open twice): the expected state while the site is asked, then the outcome.
+     */
+    private fun followWatchlist() {
+        viewModelScope.launch {
+            combine(titleInfo.watchlistToggles, titleInfo.watchlistChanges) { toggles, _ -> toggles }
+                .collect { toggles ->
+                    // Read now: a finished toggle is recorded before it stops being pending, but the flows may
+                    // deliver the two the other way round.
+                    val changes = titleInfo.watchlistChanges.value
+                    if (ref.postId in toggles) {
+                        watchlistInFlight = true
+                        inWatchlist = toggles[ref.postId]
+                    } else {
+                        val change = changes.drop(seenWatchlist).lastOrNull { it.ref.postId == ref.postId }
+                        seenWatchlist = changes.size
+                        if (change != null) inWatchlist = change.inList
+                        else if (watchlistInFlight) inWatchlist = detail?.inWatchlist // it failed
+                        else return@collect
+                        // What a later failure falls back to.
+                        detail = detail?.copy(inWatchlist = inWatchlist)
+                        watchlistInFlight = false
+                    }
+                    publish()
+                }
         }
     }
 

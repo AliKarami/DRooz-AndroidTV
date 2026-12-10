@@ -8,6 +8,7 @@ import com.alikarami.drooz.ui.home.CardUi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -215,9 +216,9 @@ class ListViewModelTest {
 
         ids = listOf(1L, 2L)
         gate = CompletableDeferred()
-        repo.watchlistChanged()
+        repo.watchlistChanged(ref(3), false)
         vm.onResume(); runCurrent()
-        assertEquals(3, vm.uiState.value.items.size)         // the old grid stays until the new one arrives
+        assertEquals(listOf("Title 1", "Title 2"), titles(vm)) // #12: the removed one is gone at once
         assertFalse(vm.uiState.value.loading)
         gate!!.complete(Unit); advanceUntilIdle()
         assertEquals(listOf("/user/watchlist/" to 1, "/user/watchlist/" to 1), api.listCalls)
@@ -242,7 +243,7 @@ class ListViewModelTest {
         assertEquals(ref(50), vm.uiState.value.hero?.ref)
 
         ids = ids - 50L
-        repo.watchlistChanged()
+        repo.watchlistChanged(ref(50), false)
         api.listCalls.clear()
         vm.onResume(); advanceUntilIdle()
         assertEquals(listOf(1, 2, 3), api.listCalls.map { it.second })
@@ -256,9 +257,9 @@ class ListViewModelTest {
         val api = FakeApi { _, p -> if (fail) error("net") else ListPage(listOf(card(1), card(2)), p, 1) }
         val (vm, repo) = watchlistVm(api); advanceUntilIdle()
         fail = true
-        repo.watchlistChanged()
+        repo.watchlistChanged(ref(1), false)
         vm.onResume(); advanceUntilIdle()
-        assertEquals(2, vm.uiState.value.items.size)
+        assertEquals(listOf("Title 2"), titles(vm))          // only the removed title goes
         assertNull(vm.uiState.value.error)
     }
 
@@ -267,9 +268,65 @@ class ListViewModelTest {
         val api = FakeApi { _, p -> ListPage(ids.map { card(it) }, p, 1) }
         val (vm, repo) = watchlistVm(api); advanceUntilIdle()
         ids = emptyList()
-        repo.watchlistChanged()
+        repo.watchlistChanged(ref(1), false)
         vm.onResume(); advanceUntilIdle()
         assertTrue(vm.uiState.value.empty)
+    }
+
+    private fun titles(vm: ListViewModel) = vm.uiState.value.items.map { it.title }
+
+    // #12: a failed reload is tried again the next time the grid shows, not forgotten until another toggle.
+    @Test fun failedWatchlistReloadIsRetriedOnTheNextResume() = runTest(dispatcher) {
+        var fail = false
+        var ids = listOf(1L)
+        val api = FakeApi { _, p -> if (fail) error("net") else ListPage(ids.map { card(it) }, p, 1) }
+        val (vm, repo) = watchlistVm(api); advanceUntilIdle()
+        ids = listOf(1L, 2L); fail = true
+        repo.watchlistChanged(ref(2), true)
+        vm.onResume(); advanceUntilIdle()
+        assertEquals(listOf("Title 1"), titles(vm))
+        fail = false
+        vm.onResume(); advanceUntilIdle()
+        assertEquals(listOf("Title 1", "Title 2"), titles(vm))
+    }
+
+    // #12: Back was faster than the site's answer: the toggle lands while the grid is already showing.
+    @Test fun watchlistFollowsAToggleThatLandsWhileShowing() = runTest(dispatcher) {
+        var ids = listOf(1L, 2L)
+        val api = FakeApi { _, p -> ListPage(ids.map { card(it) }, p, 1) }
+        val (vm, repo) = watchlistVm(api); advanceUntilIdle()
+        val showing = launch { vm.whileShowing() }; advanceUntilIdle()
+        assertEquals(1, api.listCalls.size)
+        ids = listOf(2L)
+        repo.watchlistChanged(ref(1), false); advanceUntilIdle()
+        assertEquals(listOf("Title 2"), titles(vm))
+        assertEquals(2, api.listCalls.size)
+        showing.cancel()
+    }
+
+    // #12: a first page requested before the toggle landed may still hold the removed title.
+    @Test fun toggleDuringTheFirstLoadRestartsIt() = runTest(dispatcher) {
+        val old = CompletableDeferred<ListPage>()
+        var calls = 0
+        val api = FakeApi { _, p -> if (++calls == 1) old.await() else ListPage(listOf(card(2)), p, 1) }
+        val (vm, repo) = watchlistVm(api); runCurrent()
+        repo.watchlistChanged(ref(1), false)
+        vm.onResume(); runCurrent()
+        old.complete(ListPage(listOf(card(1), card(2)), 1, 1)); advanceUntilIdle()
+        assertEquals(listOf("Title 2"), titles(vm))
+    }
+
+    // Showing again while the reload for the same toggle is under way must not start it over.
+    @Test fun resumeDuringAWatchlistReloadKeepsIt() = runTest(dispatcher) {
+        var gate: CompletableDeferred<Unit>? = null
+        val api = FakeApi { _, p -> gate?.await(); ListPage(listOf(card(2)), p, 1) }
+        val (vm, repo) = watchlistVm(api); advanceUntilIdle()
+        gate = CompletableDeferred()
+        repo.watchlistChanged(ref(1), false)
+        vm.onResume(); runCurrent()
+        vm.onResume(); runCurrent()
+        gate!!.complete(Unit); advanceUntilIdle()
+        assertEquals(2, api.listCalls.size)
     }
 
     // Other lists ignore watchlist toggles.
@@ -277,7 +334,7 @@ class ListViewModelTest {
         val api = FakeApi { _, p -> page(p, 5) }
         val repo = TitleInfoRepository(api, fetchScope = backgroundScope)
         val vm = ListViewModel(api, repo, path, "فیلم های جدید"); advanceUntilIdle()
-        repo.watchlistChanged()
+        repo.watchlistChanged(ref(1), false)
         vm.onResume(); advanceUntilIdle()
         assertEquals(1, api.listCalls.size)
     }

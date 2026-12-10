@@ -3,6 +3,8 @@ package com.alikarami.drooz.ui.title
 import com.alikarami.drooz.data.SiteApi
 import com.alikarami.drooz.player.PlayerArgs
 import com.alikarami.drooz.data.TitleInfoRepository
+import com.alikarami.drooz.data.WatchlistChange
+import androidx.lifecycle.ViewModelStore
 import com.alikarami.drooz.data.TitlePrefs
 import com.alikarami.drooz.data.WatchEntry
 import com.alikarami.drooz.data.WatchStore
@@ -319,10 +321,79 @@ class TitleViewModelTest {
     @Test fun watchlistToggleIsAnnounced() = runTest(dispatcher) {
         val (v, api, repo) = loadWithRepo(series(0).copy(inWatchlist = false))
         v.toggleWatchlist(); advanceUntilIdle()
-        assertEquals(1, repo.watchlistChanges.value)
+        assertEquals(listOf(WatchlistChange(api.d.card.ref, true)), repo.watchlistChanges.value)
         api.failWatchlist = true
         v.toggleWatchlist(); advanceUntilIdle()
-        assertEquals(1, repo.watchlistChanges.value)
+        assertEquals(listOf(WatchlistChange(api.d.card.ref, true)), repo.watchlistChanges.value)
+    }
+
+    // #12: Back before the site has answered must not lose the toggle, or «لیست من» keeps showing the title.
+    @Test fun watchlistToggleSurvivesLeavingThePage() = runTest(dispatcher) {
+        val (v, api, repo) = loadWithRepo(series(0).copy(inWatchlist = true))
+        api.gate = CompletableDeferred()
+        v.toggleWatchlist(); runCurrent()
+        ViewModelStore().apply { put("title", v) }.clear(); runCurrent()
+        api.gate!!.complete(Unit); advanceUntilIdle()
+        assertEquals(listOf(7L to "watch"), api.watchlist)
+        assertEquals(listOf(WatchlistChange(api.d.card.ref, false)), repo.watchlistChanges.value)
+        assertEquals(false, repo.peek(api.d.card.ref)?.inWatchlist)
+    }
+
+    /** Presses the heart, leaves before the site answers, and opens the same title again. */
+    private fun TestScope.leaveMidToggleAndReopen(api: FakeApi, repo: TitleInfoRepository): TitleViewModel {
+        val first = vm(api, repo); advanceUntilIdle()
+        api.gate = CompletableDeferred()
+        first.toggleWatchlist(); runCurrent()
+        ViewModelStore().apply { put("title", first) }.clear(); runCurrent()
+        return vm(api, repo).also { runCurrent() }
+    }
+
+    // PR #13 review: the site flips on every request, so a second one from a reopened page would undo the first.
+    @Test fun reopenedPageJoinsTheToggleUnderWay() = runTest(dispatcher) {
+        val api = FakeApi(series(0).copy(inWatchlist = true)); val repo = repo(api)
+        val again = leaveMidToggleAndReopen(api, repo)
+        assertEquals(false, again.uiState.value.inWatchlist)   // what the toggle will give, not the cached state
+        again.toggleWatchlist(); runCurrent()
+        api.gate!!.complete(Unit); advanceUntilIdle()
+        assertEquals(1, api.watchlist.size)
+        assertEquals(false, again.uiState.value.inWatchlist)
+        again.toggleWatchlist(); advanceUntilIdle()            // free again, from the right state
+        assertEquals(2, api.watchlist.size)
+        assertEquals(true, again.uiState.value.inWatchlist)
+        assertEquals(listOf(false, true), repo.watchlistChanges.value.map { it.inList })
+    }
+
+    @Test fun reopenedPageRevertsWhenTheToggleUnderWayFails() = runTest(dispatcher) {
+        val api = FakeApi(series(0).copy(inWatchlist = true)); val repo = repo(api)
+        val again = leaveMidToggleAndReopen(api, repo)
+        api.failWatchlist = true
+        api.gate!!.complete(Unit); advanceUntilIdle()
+        assertEquals(true, again.uiState.value.inWatchlist)
+        api.failWatchlist = false
+        again.toggleWatchlist(); advanceUntilIdle()
+        assertEquals(1, api.watchlist.size)
+        assertEquals(false, again.uiState.value.inWatchlist)
+    }
+
+    // The same title can be open twice (through «آثار پیشنهادی»): the page underneath follows the toggle.
+    @Test fun otherOpenPageOfTheTitleFollowsAToggle() = runTest(dispatcher) {
+        val api = FakeApi(series(0).copy(inWatchlist = true)); val repo = repo(api)
+        val under = vm(api, repo); advanceUntilIdle()
+        val top = vm(api, repo); advanceUntilIdle()
+        top.toggleWatchlist(); advanceUntilIdle()
+        assertEquals(false, under.uiState.value.inWatchlist)
+    }
+
+    // A page requested before the toggle landed still says the old state; it must not win.
+    @Test fun pageFetchedAcrossAToggleKeepsTheNewState() = runTest(dispatcher) {
+        val (v, api, repo) = loadWithRepo(series(0).copy(inWatchlist = true))
+        repo.invalidate(api.d.card.ref)
+        api.titleGate = CompletableDeferred()
+        v.load(); runCurrent()
+        v.toggleWatchlist(); advanceUntilIdle()
+        api.titleGate!!.complete(Unit); advanceUntilIdle()
+        assertEquals(false, v.uiState.value.inWatchlist)
+        assertEquals(false, repo.peek(api.d.card.ref)?.inWatchlist)
     }
 
     @Test fun watchlistFailureReverts() = runTest(dispatcher) {

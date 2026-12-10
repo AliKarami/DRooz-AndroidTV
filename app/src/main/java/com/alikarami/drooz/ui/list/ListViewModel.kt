@@ -87,7 +87,10 @@ class ListViewModel(
     private var loadedPage = 0
     private var lastPage = 1
     private var job: Job? = null
-    private var seenWatchlist = titleInfo.watchlistChanges.value
+    /** How many of the watchlist changes the loaded grid reflects; moves on only once a (re)load has them. */
+    private var seenWatchlist = titleInfo.watchlistChanges.value.size
+    /** The change count the reload under way is for. */
+    private var reloadingFor = -1
     private val heroes = HeroController(viewModelScope, titleInfo, dwellMs) { h -> _state.update { it.copy(hero = h) } }
 
     /** Last focused grid index, so returning from a title page restores focus. */
@@ -105,18 +108,33 @@ class ListViewModel(
     }
 
     /**
-     * The grid is showing again (Back from a title): after a watchlist toggle, the loaded pages replace the
-     * grid (no skeleton; a failure keeps it). Focus stays at its index and the hero moves to the card now there.
+     * Run while the grid is showing: [onResume] now, and again for a toggle that lands later (Back can be
+     * faster than the site's answer).
+     */
+    suspend fun whileShowing(): Nothing = titleInfo.watchlistChanges.collect { onResume() }
+
+    /**
+     * The grid is showing again (Back from a title): after a watchlist toggle, removed titles go at once and
+     * the loaded pages then replace the grid (no skeleton; a failure keeps it and is tried again the next time
+     * the grid shows). Focus stays at its index and the hero moves to the card now there.
      */
     fun onResume() {
         if (!reloadOnWatchlistChange) return
-        val changes = titleInfo.watchlistChanges.value
+        val all = titleInfo.watchlistChanges.value
+        val changes = all.size
         if (changes == seenWatchlist) return
-        seenWatchlist = changes
         if (loadedPage == 0) {
-            loadNext() // the first page never arrived: the usual path (skeleton or error screen)
+            // No first page yet: the usual path (skeleton or error screen), anew as one under way may predate the toggle.
+            seenWatchlist = changes
+            job?.cancel()
+            loadNext()
             return
         }
+        if (job?.isActive == true && reloadingFor == changes) return
+        reloadingFor = changes
+        val inList = all.drop(seenWatchlist).associate { (it.ref.kind to it.ref.postId) to it.inList }
+        val kept = cards.filter { inList[it.ref.kind to it.ref.postId] != false }
+        if (kept.size < cards.size) replaceCards(kept)
         job?.cancel()
         val pages = loadedPage
         job = viewModelScope.safeLaunch(onError = { /* keep the grid */ }) {
@@ -128,22 +146,28 @@ class ListViewModel(
                 loaded += page.items
                 last = maxOf(page.lastPage, n)
             } while (n < pages && n < last)
-            cards.clear()
-            seen.clear()
-            cards += loaded.filter { seen.add(it.ref.kind to it.ref.postId) }
             loadedPage = n
             lastPage = last
-            focusedIndex = focusedIndex.coerceAtMost(maxOf(cards.lastIndex, 0))
-            _state.update {
-                it.copy(
-                    items = cards.map { c -> c.toPosterCardUi() }, loading = false, loadingMore = false,
-                    error = null, pageError = false, endReached = loadedPage >= lastPage,
-                    hero = if (cards.isEmpty()) null else it.hero,
-                )
-            }
-            val focused = cards.getOrNull(focusedIndex)
-            if (focused != null) heroes.focus(focused.ref, focused, focused.posterHash) else heroes.clear()
+            seenWatchlist = changes
+            replaceCards(loaded)
         }
+    }
+
+    /** Swaps the grid's content in place: focus keeps its index, the hero moves to the card now there. */
+    private fun replaceCards(new: List<TitleCard>) {
+        cards.clear()
+        seen.clear()
+        cards += new.filter { seen.add(it.ref.kind to it.ref.postId) }
+        focusedIndex = focusedIndex.coerceAtMost(maxOf(cards.lastIndex, 0))
+        _state.update {
+            it.copy(
+                items = cards.map { c -> c.toPosterCardUi() }, loading = false, loadingMore = false,
+                error = null, pageError = false, endReached = loadedPage >= lastPage,
+                hero = if (cards.isEmpty()) null else it.hero,
+            )
+        }
+        val focused = cards.getOrNull(focusedIndex)
+        if (focused != null) heroes.focus(focused.ref, focused, focused.posterHash) else heroes.clear()
     }
 
     /**
